@@ -40,6 +40,13 @@ const ENROLL_STAGES: i32 = 6;
 const BG_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const BG_STALE_ON_FAIL: Duration = Duration::from_secs(5 * 60);
 const MAX_VERIFY_QUALITY_RETRIES: u32 = 3;
+const PHANTOM_DEBOUNCE: Duration = Duration::from_millis(40);
+
+/// Returns true when the sensor woke up with an empty/noise-only frame
+/// (e.g. capacitive transient induced by toggling the power button ring LED).
+fn is_phantom_touch(span: u16, foreground_ratio: f32) -> bool {
+    span == 0 || (span < MIN_ADC_DIFF_SPAN / 4 && foreground_ratio < 0.02)
+}
 
 const VALID_FINGERS: &[&str] = &[
     "left-thumb",
@@ -493,8 +500,17 @@ impl FprintDevice {
                     return;
                 }
 
-                for attempt in 0..=MAX_VERIFY_QUALITY_RETRIES {
-                    match dev.wait_finger_press_cancellable(&cancel, Duration::from_secs(20)) {
+                let verify_deadline = Instant::now() + Duration::from_secs(20);
+                let mut attempt = 0u32;
+                loop {
+                    let remaining = verify_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        if !cancel.load(Ordering::SeqCst) {
+                            let _ = tx.send(("verify-no-match", true));
+                        }
+                        return;
+                    }
+                    match dev.wait_finger_press_cancellable(&cancel, remaining) {
                         Ok(true) => {}
                         Ok(false) => {
                             if !cancel.load(Ordering::SeqCst) {
@@ -528,12 +544,18 @@ impl FprintDevice {
                         &probe_u8,
                     );
 
+                    if is_phantom_touch(span, probe_tmpl.foreground_ratio) {
+                        std::thread::sleep(PHANTOM_DEBOUNCE);
+                        continue;
+                    }
+
                     if (span < MIN_ADC_DIFF_SPAN || !probe_tmpl.is_good_quality())
                         && attempt < MAX_VERIFY_QUALITY_RETRIES
                     {
+                        attempt += 1;
                         eprintln!(
                             "verify low-quality touch user={user} attempt={} span={span} fg={:.0}%",
-                            attempt + 1,
+                            attempt,
                             probe_tmpl.foreground_ratio * 100.0
                         );
                         let _ = tx.send(("verify-retry-scan", false));
@@ -583,8 +605,6 @@ impl FprintDevice {
                     }
                     return;
                 }
-
-                let _ = tx.send(("verify-no-match", true));
             });
 
             while let Some((msg, done)) = rx.recv().await {
@@ -710,6 +730,10 @@ impl FprintDevice {
                         usize::from(info.height),
                         &frame,
                     );
+                    if is_phantom_touch(span, prep.foreground_ratio) {
+                        std::thread::sleep(PHANTOM_DEBOUNCE);
+                        continue;
+                    }
                     if span < MIN_ADC_DIFF_SPAN || !prep.is_good_quality() {
                         eprintln!(
                             "enroll low-quality touch user={user} finger={finger} span={span} fg={:.0}%",
