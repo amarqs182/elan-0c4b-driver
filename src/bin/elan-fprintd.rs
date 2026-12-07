@@ -411,9 +411,19 @@ impl FprintDevice {
         Ok(())
     }
 
-    async fn release(&self) -> Result<(), FprintError> {
-        let mut guard = self.state.lock().unwrap();
-        release_state(&mut guard);
+    async fn release(
+        &self,
+        #[zbus(signal_context)] ctxt: SignalContext<'_>,
+    ) -> Result<(), FprintError> {
+        let was_needed = {
+            let mut guard = self.state.lock().unwrap();
+            let prev = guard.finger_needed;
+            release_state(&mut guard);
+            prev
+        };
+        if was_needed {
+            let _ = self.finger_needed_changed(&ctxt).await;
+        }
         Ok(())
     }
 
@@ -446,9 +456,6 @@ impl FprintDevice {
         };
 
         let first = selected[0].clone();
-        Self::verify_finger_selected(&ctxt, &first)
-            .await
-            .map_err(|e| FprintError::Internal(e.to_string()))?;
 
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -460,6 +467,7 @@ impl FprintDevice {
             guard.finger_needed = true;
             guard.finger_present = false;
         }
+        let _ = self.finger_needed_changed(&ctxt).await;
 
         let state = self.state.clone();
         let usb_lock = self.usb_lock.clone();
@@ -469,6 +477,10 @@ impl FprintDevice {
         let threshold = match_threshold();
 
         tokio::spawn(async move {
+            // Yield once so the VerifyStart D-Bus method reply is flushed before
+            // VerifyFingerSelected arrives at pam_fprintd.
+            tokio::task::yield_now().await;
+            let _ = Self::verify_finger_selected(&ctxt, &first).await;
             let _guard = usb_lock.lock().await;
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(&'static str, bool)>();
 
@@ -476,13 +488,21 @@ impl FprintDevice {
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
-                let Ok(dev) = Elan0c4b::open() else {
-                    let _ = tx.send(("verify-disconnected", true));
-                    return;
+                let dev = match Elan0c4b::open() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("verify Elan0c4b::open error: {e}");
+                        let _ = tx.send(("verify-disconnected", true));
+                        return;
+                    }
                 };
-                let Ok(cached) = get_or_refresh_sensor(&dev, &sensor_cache, false) else {
-                    let _ = tx.send(("verify-unknown-error", true));
-                    return;
+                let cached = match get_or_refresh_sensor(&dev, &sensor_cache, false) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("verify get_or_refresh_sensor error: {e}");
+                        let _ = tx.send(("verify-unknown-error", true));
+                        return;
+                    }
                 };
                 let info = cached.info;
                 let bg = cached.background;
@@ -624,8 +644,12 @@ impl FprintDevice {
         Ok(())
     }
 
-    async fn verify_stop(&self) -> fdo::Result<()> {
+    async fn verify_stop(
+        &self,
+        #[zbus(signal_context)] ctxt: SignalContext<'_>,
+    ) -> fdo::Result<()> {
         self.cancel_active();
+        let _ = self.finger_needed_changed(&ctxt).await;
         Ok(())
     }
 
@@ -651,6 +675,7 @@ impl FprintDevice {
             guard.finger_needed = true;
             guard.finger_present = false;
         }
+        let _ = self.finger_needed_changed(&ctxt).await;
 
         let finger = finger_name.to_string();
         let state = self.state.clone();
@@ -792,8 +817,12 @@ impl FprintDevice {
         Ok(())
     }
 
-    async fn enroll_stop(&self) -> fdo::Result<()> {
+    async fn enroll_stop(
+        &self,
+        #[zbus(signal_context)] ctxt: SignalContext<'_>,
+    ) -> fdo::Result<()> {
         self.cancel_active();
+        let _ = self.finger_needed_changed(&ctxt).await;
         Ok(())
     }
 
